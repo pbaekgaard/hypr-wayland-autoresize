@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <unordered_map>
 
 #define WLR_USE_UNSTABLE
@@ -25,12 +26,19 @@ namespace {
         CHyprSignalListener commit;
         CHyprSignalListener destroy;
         Vector2D            lastCommittedSize;
+        std::optional<bool> lastUnconstrained;
     };
 
     std::unordered_map<Desktop::View::CWindow*, SWindowWatch> g_watches;
     CHyprSignalListener                                       g_openListener;
     CHyprSignalListener                                       g_floatingListener;
+    CHyprSignalListener                                       g_updateStateListener;
     CHyprSignalListener                                       g_closeListener;
+
+    bool isPseudoTiled(const PHLWINDOW& window) {
+        const auto TARGET = window ? window->layoutTarget() : nullptr;
+        return TARGET && !window->isFloating() && TARGET->isPseudo();
+    }
 
     SP<CXDGToplevelResource> getXdgToplevel(const PHLWINDOW& window) {
         if (!Desktop::View::valid(window))
@@ -57,23 +65,30 @@ namespace {
         return XDG_SURFACE->m_toplevel.lock();
     }
 
-    void syncToplevelStates(const PHLWINDOW& window) {
+    void syncToplevelStates(const PHLWINDOW& window, bool force = false) {
         const auto TOPLEVEL = getXdgToplevel(window);
         if (!TOPLEVEL)
             return;
 
-        const bool IS_FS    = Fullscreen::controller()->isFullscreen(window);
-        const bool IS_FLOAT = window->isFloating() && !IS_FS;
-        auto&      states   = TOPLEVEL->m_pendingApply.states;
+        const bool IS_FS         = Fullscreen::controller()->isFullscreen(window);
+        const bool UNCONSTRAINED = (window->isFloating() || isPseudoTiled(window)) && !IS_FS;
 
-        if (IS_FLOAT) {
+        if (const auto IT = g_watches.find(window.get()); IT != g_watches.end()) {
+            if (!force && IT->second.lastUnconstrained.has_value() && *IT->second.lastUnconstrained == UNCONSTRAINED)
+                return;
+            IT->second.lastUnconstrained = UNCONSTRAINED;
+        }
+
+        auto& states = TOPLEVEL->m_pendingApply.states;
+
+        if (UNCONSTRAINED) {
             std::erase(states, XDG_TOPLEVEL_STATE_MAXIMIZED);
             std::erase(states, XDG_TOPLEVEL_STATE_TILED_LEFT);
             std::erase(states, XDG_TOPLEVEL_STATE_TILED_RIGHT);
             std::erase(states, XDG_TOPLEVEL_STATE_TILED_TOP);
             std::erase(states, XDG_TOPLEVEL_STATE_TILED_BOTTOM);
-            // Tell floating Wayland clients they are unconstrained so they can
-            // programmatically resize themselves (e.g. SDL3 / QEMU mode switches).
+            // Tell floating / pseudotiled Wayland clients they are unconstrained so they
+            // can programmatically resize themselves (e.g. SDL3 / QEMU mode switches).
             TOPLEVEL->setSize({0, 0});
         } else {
             auto ensureState = [&](xdgToplevelState s) {
@@ -96,11 +111,16 @@ namespace {
         if (WINDOW->backend().type() != Desktop::View::eBackendType::WINDOW_BACKEND_WAYLAND)
             return;
 
-        if (!WINDOW->isFloating() || Fullscreen::controller()->isFullscreen(WINDOW))
+        if (Fullscreen::controller()->isFullscreen(WINDOW))
             return;
 
         const auto TARGET = WINDOW->layoutTarget();
         if (!TARGET)
+            return;
+
+        const bool IS_FLOATING = WINDOW->isFloating();
+        const bool IS_PSEUDO   = !IS_FLOATING && TARGET->isPseudo();
+        if (!IS_FLOATING && !IS_PSEUDO)
             return;
 
         if (g_layoutManager && g_layoutManager->dragController() && g_layoutManager->dragController()->target() == TARGET)
@@ -122,22 +142,32 @@ namespace {
                 return;
         }
 
-        const Vector2D OLD_POS = WINDOW->positionAnimation()->goal();
-        Vector2D       newPos  = OLD_POS + (GOAL - NEW_SIZE) / 2.0;
+        if (IS_FLOATING) {
+            const Vector2D OLD_POS = WINDOW->positionAnimation()->goal();
+            Vector2D       newPos  = OLD_POS + (GOAL - NEW_SIZE) / 2.0;
 
-        if (const auto PMONITOR = WINDOW->m_monitor.lock()) {
-            const CBox     WORK_AREA = PMONITOR->logicalBoxMinusReserved();
-            const Vector2D AREA_MIN  = WORK_AREA.pos();
-            const Vector2D AREA_MAX  = WORK_AREA.pos() + WORK_AREA.size();
+            if (const auto PMONITOR = WINDOW->m_monitor.lock()) {
+                const CBox     WORK_AREA = PMONITOR->logicalBoxMinusReserved();
+                const Vector2D AREA_MIN  = WORK_AREA.pos();
+                const Vector2D AREA_MAX  = WORK_AREA.pos() + WORK_AREA.size();
 
-            if (NEW_SIZE.x <= WORK_AREA.w)
-                newPos.x = std::clamp(newPos.x, AREA_MIN.x, AREA_MAX.x - NEW_SIZE.x);
-            if (NEW_SIZE.y <= WORK_AREA.h)
-                newPos.y = std::clamp(newPos.y, AREA_MIN.y, AREA_MAX.y - NEW_SIZE.y);
+                if (NEW_SIZE.x <= WORK_AREA.w)
+                    newPos.x = std::clamp(newPos.x, AREA_MIN.x, AREA_MAX.x - NEW_SIZE.x);
+                if (NEW_SIZE.y <= WORK_AREA.h)
+                    newPos.y = std::clamp(newPos.y, AREA_MIN.y, AREA_MAX.y - NEW_SIZE.y);
+            }
+
+            newPos = newPos.floor();
+            g_layoutManager->setTargetGeom(CBox{newPos, NEW_SIZE}, TARGET);
+        } else {
+            Vector2D       pseudoSize = NEW_SIZE;
+            const Vector2D TILE_SIZE  = TARGET->position().size();
+            if (TILE_SIZE.x > 1.0 && TILE_SIZE.y > 1.0) {
+                pseudoSize.x = std::min(pseudoSize.x, TILE_SIZE.x);
+                pseudoSize.y = std::min(pseudoSize.y, TILE_SIZE.y);
+            }
+            TARGET->setPseudoSize(pseudoSize);
         }
-
-        newPos = newPos.floor();
-        g_layoutManager->setTargetGeom(CBox{newPos, NEW_SIZE}, TARGET);
     }
 
     void unwatchWindow(Desktop::View::CWindow* raw) {
@@ -151,44 +181,43 @@ namespace {
         if (window->backend().type() != Desktop::View::eBackendType::WINDOW_BACKEND_WAYLAND)
             return;
 
-        syncToplevelStates(window);
-
         auto* raw = window.get();
-        if (g_watches.contains(raw))
-            return;
+        if (!g_watches.contains(raw)) {
+            PHLWINDOWREF weak = window;
+            SWindowWatch watch;
+            watch.window          = weak;
+            watch.geometryChanged = window->backend().m_events.geometryChanged.listen([weak](const CBox& box) {
+                if (const auto W = weak.lock())
+                    maybeResizeFromClient(W, box.size());
+            });
+            watch.commit          = window->backend().m_events.commit.listen([weak, raw](bool initial) {
+                if (initial)
+                    return;
+                const auto W = weak.lock();
+                if (!W)
+                    return;
+                const auto IT = g_watches.find(raw);
+                if (IT == g_watches.end())
+                    return;
 
-        PHLWINDOWREF weak = window;
-        SWindowWatch watch;
-        watch.window          = weak;
-        watch.geometryChanged = window->backend().m_events.geometryChanged.listen([weak](const CBox& box) {
-            if (const auto W = weak.lock())
-                maybeResizeFromClient(W, box.size());
-        });
-        watch.commit          = window->backend().m_events.commit.listen([weak, raw](bool initial) {
-            if (initial)
-                return;
-            const auto W = weak.lock();
-            if (!W)
-                return;
-            const auto IT = g_watches.find(raw);
-            if (IT == g_watches.end())
-                return;
+                Vector2D sz = W->backend().geometry().box.size();
+                if (sz.x <= 1.0 || sz.y <= 1.0) {
+                    if (const auto SURF = W->backend().surface())
+                        sz = SURF->m_current.size;
+                }
+                if (sz == IT->second.lastCommittedSize)
+                    return;
+                IT->second.lastCommittedSize = sz;
+                maybeResizeFromClient(W, sz);
+            });
+            watch.destroy         = window->backend().m_events.destroy.listen([raw]() {
+                unwatchWindow(raw);
+            });
 
-            Vector2D sz = W->backend().geometry().box.size();
-            if (sz.x <= 1.0 || sz.y <= 1.0) {
-                if (const auto SURF = W->backend().surface())
-                    sz = SURF->m_current.size;
-            }
-            if (sz == IT->second.lastCommittedSize)
-                return;
-            IT->second.lastCommittedSize = sz;
-            maybeResizeFromClient(W, sz);
-        });
-        watch.destroy         = window->backend().m_events.destroy.listen([raw]() {
-            unwatchWindow(raw);
-        });
+            g_watches.emplace(raw, std::move(watch));
+        }
 
-        g_watches.emplace(raw, std::move(watch));
+        syncToplevelStates(window, true);
     }
 
 } // namespace
@@ -216,6 +245,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         syncToplevelStates(window);
     });
 
+    g_updateStateListener = Event::bus()->m_events.window.updateState.listen([](PHLWINDOW window, const Desktop::View::SWindowStateUpdate&) {
+        syncToplevelStates(window);
+    });
+
     g_closeListener = Event::bus()->m_events.window.close.listen([](PHLWINDOW window) {
         if (window)
             unwatchWindow(window.get());
@@ -228,12 +261,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
     }
 
-    return {"wayland-autoresize", "Auto-resize floating Wayland windows on client geometry changes", "pbaekgaard", "1.0"};
+    return {"wayland-autoresize", "Auto-resize floating and pseudotiled Wayland windows on client geometry changes", "pbaekgaard", "1.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     g_openListener.reset();
     g_floatingListener.reset();
+    g_updateStateListener.reset();
     g_closeListener.reset();
     g_watches.clear();
 }
