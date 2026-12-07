@@ -13,6 +13,15 @@ This plugin uses Hyprland's public event/signal API (no binary function hooks) t
 
 ## Build & Install
 
+### With `hyprpm`
+
+```bash
+hyprpm add https://github.com/pbaekgaard/hypr-wayland-autoresize
+hyprpm enable wayland-autoresize
+```
+
+### Manual build & install
+
 Requires Hyprland headers (`pkg-config hyprland`) and a C++23 compiler.
 
 ```bash

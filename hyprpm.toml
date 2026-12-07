@@ -1,0 +1,11 @@
+[repository]
+name = "hypr-wayland-autoresize"
+authors = ["pbaekgaard"]
+
+[wayland-autoresize]
+description = "Auto-resize floating Wayland windows on client geometry changes"
+authors = ["pbaekgaard"]
+output = "hypr-wayland-autoresize.so"
+build = [
+    "make all",
+]
