@@ -7,6 +7,7 @@
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
@@ -71,7 +72,8 @@ namespace {
             return;
 
         const bool IS_FS         = Fullscreen::controller()->isFullscreen(window);
-        const bool UNCONSTRAINED = (window->isFloating() || isPseudoTiled(window)) && !IS_FS;
+        const bool IS_PSEUDO     = isPseudoTiled(window);
+        const bool UNCONSTRAINED = (window->isFloating() || IS_PSEUDO) && !IS_FS;
 
         if (const auto IT = g_watches.find(window.get()); IT != g_watches.end()) {
             if (!force && IT->second.lastUnconstrained.has_value() && *IT->second.lastUnconstrained == UNCONSTRAINED)
@@ -160,13 +162,36 @@ namespace {
             newPos = newPos.floor();
             g_layoutManager->setTargetGeom(CBox{newPos, NEW_SIZE}, TARGET);
         } else {
-            Vector2D       pseudoSize = NEW_SIZE;
-            const Vector2D TILE_SIZE  = TARGET->position().size();
-            if (TILE_SIZE.x > 1.0 && TILE_SIZE.y > 1.0) {
-                pseudoSize.x = std::min(pseudoSize.x, TILE_SIZE.x);
-                pseudoSize.y = std::min(pseudoSize.y, TILE_SIZE.y);
+            const auto RESERVED = WINDOW->getFullWindowReservedArea();
+            Vector2D   extra    = RESERVED.topLeft + RESERVED.bottomRight;
+            if (extra.x <= 0.0 && extra.y <= 0.0) {
+                const double B = std::max(0, WINDOW->presentation().borderSize());
+                extra          = {B * 2.0, B * 2.0};
             }
+            Vector2D pseudoSize = NEW_SIZE + extra;
+
+            if (const auto PMONITOR = WINDOW->m_monitor.lock()) {
+                const Vector2D WORK_SIZE = PMONITOR->logicalBoxMinusReserved().size();
+                if (WORK_SIZE.x > 1.0 && WORK_SIZE.y > 1.0) {
+                    pseudoSize.x = std::min(pseudoSize.x, WORK_SIZE.x);
+                    pseudoSize.y = std::min(pseudoSize.y, WORK_SIZE.y);
+                }
+            }
+
+            const Vector2D TILE_SIZE = TARGET->position().size();
+            if (TILE_SIZE.x > 1.0 && TILE_SIZE.y > 1.0) {
+                const Vector2D DELTA{
+                    std::max(0.0, pseudoSize.x - TILE_SIZE.x),
+                    std::max(0.0, pseudoSize.y - TILE_SIZE.y),
+                };
+                if (DELTA.x > 1.0 || DELTA.y > 1.0)
+                    g_layoutManager->resizeTarget(DELTA, TARGET);
+            }
+
             TARGET->setPseudoSize(pseudoSize);
+
+            if (const auto TOPLEVEL = getXdgToplevel(WINDOW))
+                TOPLEVEL->setSize({0, 0});
         }
     }
 
@@ -218,6 +243,19 @@ namespace {
         }
 
         syncToplevelStates(window, true);
+
+        if (isPseudoTiled(window)) {
+            Vector2D sz = window->backend().geometry().box.size();
+            if (sz.x <= 1.0 || sz.y <= 1.0) {
+                if (const auto SURF = window->backend().surface())
+                    sz = SURF->m_current.size;
+            }
+            if (sz.x > 1.0 && sz.y > 1.0) {
+                if (const auto IT = g_watches.find(raw); IT != g_watches.end())
+                    IT->second.lastCommittedSize = sz;
+                maybeResizeFromClient(window, sz);
+            }
+        }
     }
 
 } // namespace
@@ -261,7 +299,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
     }
 
-    return {"wayland-autoresize", "Auto-resize floating and pseudotiled Wayland windows on client geometry changes", "pbaekgaard", "1.1"};
+    return {"wayland-autoresize", "Auto-resize floating and pseudotiled Wayland windows on client geometry changes", "pbaekgaard", "1.2"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
