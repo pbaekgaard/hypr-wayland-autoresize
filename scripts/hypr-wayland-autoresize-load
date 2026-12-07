@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Auto-rebuild (when Hyprland's ABI changes) and load hypr-wayland-autoresize.so.
+set -euo pipefail
+
+REPO_DIR="${HYPR_WAYLAND_AUTORESIZE_DIR:-$HOME/private/hypr-wayland-autoresize}"
+LIBDIR="${HOME}/.local/lib"
+SO_PATH="${LIBDIR}/hypr-wayland-autoresize.so"
+ABI_STAMP="${LIBDIR}/hypr-wayland-autoresize.abi"
+
+current_abi="$(hyprctl version 2>/dev/null | sed -n 's/^Version ABI string: //p' | head -n1)"
+[ -n "$current_abi" ] || exit 0
+
+stored_abi=""
+[ -f "$ABI_STAMP" ] && stored_abi="$(cat "$ABI_STAMP")"
+
+if [ ! -f "$SO_PATH" ] || [ "$current_abi" != "$stored_abi" ]; then
+    if [ -d "$REPO_DIR" ]; then
+        make -C "$REPO_DIR" clean all install
+        printf '%s\n' "$current_abi" > "$ABI_STAMP"
+    fi
+fi
+
+if ! hyprctl plugin list 2>/dev/null | grep -q '^Plugin wayland-autoresize '; then
+    hyprctl plugin load "$SO_PATH" >/dev/null
+fi
